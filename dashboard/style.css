@@ -693,8 +693,13 @@ body::before {
    ============================================================================ */
 
 .monitor-mode .main {
-    padding: 6px 10px;
-    max-width: 100%;
+    padding: 10px 14px;
+    margin: 12px;
+    max-width: calc(100% - 24px);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    box-shadow: var(--shadow-card);
 }
 
 .monitor-mode .header {
@@ -717,16 +722,25 @@ body::before {
 .monitor-mode .panels-wrapper {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    height: calc(100vh - 72px);
+    gap: 12px;
+    height: calc(100vh - 120px);
     overflow: hidden;
 }
 
 .monitor-mode .panel-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    justify-content: flex-start;
     margin-bottom: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding-right: 4px;
+    min-height: 0;
+}
+
+.monitor-mode .sensor-section {
+    margin-bottom: 0;
 }
 
 /* Thin scrollbar for cards panel */
@@ -737,7 +751,9 @@ body::before {
 .monitor-mode .panel-charts {
     gap: 6px;
     overflow-y: auto;
+    overflow-x: hidden;
     padding-right: 4px;
+    min-height: 0; /* Crucial for grid overflow */
 }
 
 .monitor-mode .panel-charts::-webkit-scrollbar { width: 4px; }
