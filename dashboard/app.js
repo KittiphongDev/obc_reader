@@ -7,10 +7,23 @@
     'use strict';
 
     // ---- Constants -----------------------------------------------------------
-    const MAX_CHART_POINTS = 100;  // Keep last 100 data points on charts
+    const MAX_CHART_POINTS = 100;
     const CHART_COLORS = [
         '#4f8cff', '#38d9f5', '#34d399', '#fbbf24', '#fb923c', '#a78bfa'
     ];
+
+    // ---- Binary Protocol Constants -------------------------------------------
+    const SYNC1 = 0xAA;
+    const SYNC2 = 0x55;
+    const FRAME_SIZE = 55; // 2 sync + 52 payload + 1 CRC
+
+    // PC-side conversion factors (from datasheet values)
+    const INA_BUS_LSB     = 0.00125;   // V per bit
+    const INA_SHUNT_LSB   = 0.0025;    // mV per bit
+    const INA_CURRENT_LSB = 0.000125;  // A per bit (4.096/32768)
+    const TMP_LSB         = 0.0625;    // °C per bit (after >>4)
+    const ADM_V_SCALE     = 6.65 / 4.096;       // ~1.6235 mV per bit
+    const ADM_I_SCALE     = 0.10584 / (4.096 * 0.06); // ~0.4307 mA per bit
 
     // ---- State ---------------------------------------------------------------
     const state = {
@@ -19,7 +32,7 @@
         connected: false,
         demoMode: false,
         demoInterval: null,
-        buffer: '',
+        binBuffer: new Uint8Array(0), // binary byte buffer
         packetCount: 0,
         startTime: null,
         lastUpdateTime: null,
@@ -247,57 +260,70 @@
         updateConnectionUI(false);
     }
 
-    // ---- Demo Mode -----------------------------------------------------------
-    // Baseline values from real board output (PuTTY screenshot)
+    // ---- Demo Mode (generates mock binary frames) -----------------------------
     const MOCK_BASELINE = {
         ina226: [
-            { bus: 2.050, shunt: 0.000, current: 0.000 },
-            { bus: 2.037, shunt: 0.000, current: 0.000 },
-            { bus: 2.082, shunt: 0.000, current: 0.000 },
-            { bus: 2.044, shunt: 0.000, current: 0.000 },
-            { bus: 3.009, shunt: 4.358, current: 0.436 },
-            { bus: 3.061, shunt: -4.385, current: -0.438 },
+            { bus: 1640, shunt: 0, current: 0 },
+            { bus: 1630, shunt: 0, current: 0 },
+            { bus: 1666, shunt: 0, current: 0 },
+            { bus: 1635, shunt: 0, current: 0 },
+            { bus: 2407, shunt: 1743, current: 3488 },
+            { bus: 2449, shunt: -1754, current: -3504 },
         ],
-        tmp102: [26.50, 26.12],
+        tmp102: [0x01A80, 0x01A10],
         adm1177: [
-            { voltage: 5088, current: 311 },
-            { voltage: 5052, current: 7 },
-            { voltage: 5093, current: 15 },
-            { voltage: 5067, current: 4 },
+            [0xC3, 0x4C, 0x7F], [0xC2, 0x01, 0x10],
+            [0xC3, 0x02, 0xF0], [0xC2, 0x00, 0x40],
         ]
     };
 
-    function jitter(val, range) {
-        return val + (Math.random() - 0.5) * 2 * range;
+    function jitterI16(val, range) {
+        return Math.round(val + (Math.random() - 0.5) * 2 * range);
     }
 
-    function generateMockFrame() {
-        let frame = '\x1Bc';
+    function generateMockBinaryFrame() {
+        const buf = new ArrayBuffer(FRAME_SIZE);
+        const view = new DataView(buf);
+        const bytes = new Uint8Array(buf);
+
+        bytes[0] = SYNC1;
+        bytes[1] = SYNC2;
+
+        let offset = 2;
+        // INA226 bus voltage raw (6 × int16 LE)
         for (let i = 0; i < 6; i++) {
-            const b = MOCK_BASELINE.ina226[i];
-            const bus = jitter(b.bus, 0.008).toFixed(3);
-            const shunt = jitter(b.shunt, 0.05).toFixed(3);
-            const current = jitter(b.current, 0.005).toFixed(3);
-            frame += `INA226[${i}]:\n`;
-            frame += `  Bus Voltage   (V):  ${bus}\n`;
-            frame += `  Shunt Voltage (mV): ${shunt}\n`;
-            frame += `  Current       (A):  ${current}\n`;
-            frame += '-----------------------------------\n';
+            view.setInt16(offset, jitterI16(MOCK_BASELINE.ina226[i].bus, 6), true);
+            offset += 2;
         }
+        // INA226 shunt voltage raw (6 × int16 LE)
+        for (let i = 0; i < 6; i++) {
+            view.setInt16(offset, jitterI16(MOCK_BASELINE.ina226[i].shunt, 20), true);
+            offset += 2;
+        }
+        // INA226 current raw (6 × int16 LE)
+        for (let i = 0; i < 6; i++) {
+            view.setInt16(offset, jitterI16(MOCK_BASELINE.ina226[i].current, 40), true);
+            offset += 2;
+        }
+        // TMP102 raw (2 × uint16 LE)
         for (let i = 0; i < 2; i++) {
-            const temp = jitter(MOCK_BASELINE.tmp102[i], 0.2).toFixed(2);
-            frame += `TMP102[${i}]: ${temp} °C\n`;
+            view.setUint16(offset, jitterI16(MOCK_BASELINE.tmp102[i], 5), true);
+            offset += 2;
         }
+        // ADM1177 raw bytes (4 × 3 bytes)
         for (let i = 0; i < 4; i++) {
-            const a = MOCK_BASELINE.adm1177[i];
-            const v = String(Math.round(jitter(a.voltage, 5))).padStart(4, '0');
-            const c = String(Math.round(jitter(a.current, 2))).padStart(4, '0');
-            frame += `ADM1177[${i}]:\n`;
-            frame += `  Voltage (mV): ${v}\n`;
-            frame += `  Current (mA): ${c}\n`;
-            frame += '-----------------------------------\n';
+            const base = MOCK_BASELINE.adm1177[i];
+            bytes[offset]     = base[0];
+            bytes[offset + 1] = base[1];
+            bytes[offset + 2] = base[2];
+            offset += 3;
         }
-        return frame;
+        // CRC: XOR of payload bytes (offset 2..53)
+        let crc = 0;
+        for (let i = 2; i < FRAME_SIZE - 1; i++) crc ^= bytes[i];
+        bytes[FRAME_SIZE - 1] = crc;
+
+        return new Uint8Array(buf);
     }
 
     function startDemo() {
@@ -308,101 +334,142 @@
         updateConnectionUI(true);
         initCharts();
 
-        // Send a mock frame immediately, then every 300ms (matching Arduino delay)
-        processIncoming(generateMockFrame());
+        processBinaryChunk(generateMockBinaryFrame());
         state.demoInterval = setInterval(() => {
-            processIncoming(generateMockFrame());
+            processBinaryChunk(generateMockBinaryFrame());
         }, 300);
     }
 
+    // ---- Serial Read Loop (raw binary) ---------------------------------------
     async function readLoop() {
-        const decoder = new TextDecoderStream();
-        const inputDone = state.port.readable.pipeTo(decoder.writable);
-        const inputStream = decoder.readable;
-        state.reader = inputStream.getReader();
+        const reader = state.port.readable.getReader();
+        state.reader = reader;
 
         try {
             while (state.connected) {
-                const { value, done } = await state.reader.read();
+                const { value, done } = await reader.read();
                 if (done) break;
-                if (value) {
-                    processIncoming(value);
-                }
+                if (value) processBinaryChunk(value);
             }
         } catch (err) {
-            if (state.connected) {
-                console.error('Read error:', err);
-            }
+            if (state.connected) console.error('Read error:', err);
         } finally {
-            state.reader.releaseLock();
+            reader.releaseLock();
         }
     }
 
-    // ---- Data Parsing --------------------------------------------------------
-    function processIncoming(text) {
-        // Append raw output
+    // ---- Binary Frame Parser -------------------------------------------------
+    function processBinaryChunk(chunk) {
+        // Append chunk to buffer
+        const merged = new Uint8Array(state.binBuffer.length + chunk.length);
+        merged.set(state.binBuffer);
+        merged.set(chunk, state.binBuffer.length);
+        state.binBuffer = merged;
+
+        // Raw hex display
         if (state.rawVisible) {
-            appendRaw(text);
+            appendRawHex(chunk);
         }
 
-        state.buffer += text;
-
-        // Parse INA226 blocks
-        const inaRegex = /INA226\[(\d+)\]:\s*\n\s*Bus Voltage\s*\(V\):\s*([\d.\-]+)\s*\n\s*Shunt Voltage\s*\(mV\):\s*([\d.\-]+)\s*\n\s*Current\s*\(A\):\s*([\d.\-]+)/g;
-        let match;
-        while ((match = inaRegex.exec(state.buffer)) !== null) {
-            const idx = parseInt(match[1]);
-            if (idx >= 0 && idx < 6) {
-                state.data.ina226[idx].busVoltage = parseFloat(match[2]);
-                state.data.ina226[idx].shuntVoltage = parseFloat(match[3]);
-                state.data.ina226[idx].current = parseFloat(match[4]);
-                updateINA226Card(idx);
+        // Scan for complete frames
+        while (state.binBuffer.length >= FRAME_SIZE) {
+            // Find sync pattern
+            let syncIdx = -1;
+            for (let i = 0; i <= state.binBuffer.length - FRAME_SIZE; i++) {
+                if (state.binBuffer[i] === SYNC1 && state.binBuffer[i + 1] === SYNC2) {
+                    syncIdx = i;
+                    break;
+                }
             }
-        }
 
-        // Parse TMP102
-        const tmpRegex = /TMP102\[(\d+)\]:\s*([\d.\-]+)\s*°C/g;
-        while ((match = tmpRegex.exec(state.buffer)) !== null) {
-            const idx = parseInt(match[1]);
-            if (idx >= 0 && idx < 2) {
-                state.data.tmp102[idx].temperature = parseFloat(match[2]);
-                updateTMP102Card(idx);
+            if (syncIdx < 0) {
+                // No sync found, keep last byte (could be start of sync)
+                state.binBuffer = state.binBuffer.slice(Math.max(0, state.binBuffer.length - 1));
+                break;
             }
-        }
 
-        // Parse ADM1177
-        const admRegex = /ADM1177\[(\d+)\]:\s*\n\s*Voltage\s*\(mV\):\s*(\d+)\s*\n\s*Current\s*\(mA\):\s*(\d+)/g;
-        while ((match = admRegex.exec(state.buffer)) !== null) {
-            const idx = parseInt(match[1]);
-            if (idx >= 0 && idx < 4) {
-                state.data.adm1177[idx].voltage = parseInt(match[2]);
-                state.data.adm1177[idx].current = parseInt(match[3]);
-                updateADM1177Card(idx);
+            // Discard bytes before sync
+            if (syncIdx > 0) {
+                state.binBuffer = state.binBuffer.slice(syncIdx);
             }
-        }
 
-        // Detect full frame (when we see the screen clear escape)
-        if (state.buffer.includes('\x1Bc')) {
-            const parts = state.buffer.split('\x1Bc');
-            // Keep only the last incomplete part
-            state.buffer = parts[parts.length - 1];
-            
-            // Track update rate
+            // Check if we have a full frame
+            if (state.binBuffer.length < FRAME_SIZE) break;
+
+            // Verify CRC
+            const frame = state.binBuffer.slice(0, FRAME_SIZE);
+            let crc = 0;
+            for (let i = 2; i < FRAME_SIZE - 1; i++) crc ^= frame[i];
+
+            if (crc !== frame[FRAME_SIZE - 1]) {
+                // CRC mismatch — skip this sync and try next
+                state.binBuffer = state.binBuffer.slice(1);
+                continue;
+            }
+
+            // Valid frame — decode it
+            decodeBinaryFrame(frame);
+
+            // Advance past this frame
+            state.binBuffer = state.binBuffer.slice(FRAME_SIZE);
+
+            // Track stats
             const now = Date.now();
             state.updateTimestamps.push(now);
-            // Keep last 10 timestamps
-            if (state.updateTimestamps.length > 10) {
-                state.updateTimestamps.shift();
-            }
+            if (state.updateTimestamps.length > 10) state.updateTimestamps.shift();
             state.packetCount++;
             updateStats();
             pushChartData();
         }
 
         // Prevent buffer from growing too large
-        if (state.buffer.length > 10000) {
-            state.buffer = state.buffer.slice(-5000);
+        if (state.binBuffer.length > 500) {
+            state.binBuffer = state.binBuffer.slice(-FRAME_SIZE);
         }
+    }
+
+    function decodeBinaryFrame(frame) {
+        const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+        let offset = 2; // skip sync bytes
+
+        // INA226 bus voltage (6 × int16 LE)
+        for (let i = 0; i < 6; i++) {
+            const raw = view.getInt16(offset, true);
+            state.data.ina226[i].busVoltage = raw * INA_BUS_LSB;
+            offset += 2;
+        }
+        // INA226 shunt voltage (6 × int16 LE)
+        for (let i = 0; i < 6; i++) {
+            const raw = view.getInt16(offset, true);
+            state.data.ina226[i].shuntVoltage = raw * INA_SHUNT_LSB;
+            offset += 2;
+        }
+        // INA226 current (6 × int16 LE)
+        for (let i = 0; i < 6; i++) {
+            const raw = view.getInt16(offset, true);
+            state.data.ina226[i].current = raw * INA_CURRENT_LSB;
+            offset += 2;
+        }
+        // TMP102 temperature (2 × uint16 LE)
+        for (let i = 0; i < 2; i++) {
+            const raw = view.getUint16(offset, true);
+            state.data.tmp102[i].temperature = ((raw << 16) >> 20) * TMP_LSB;
+            offset += 2;
+        }
+        // ADM1177 raw bytes (4 × 3 bytes)
+        for (let i = 0; i < 4; i++) {
+            const b0 = frame[offset], b1 = frame[offset + 1], b2 = frame[offset + 2];
+            const vRaw = (b0 << 4) | (b2 >> 4);
+            const iRaw = (b1 << 4) | (b2 & 0x0F);
+            state.data.adm1177[i].voltage = Math.round(vRaw * ADM_V_SCALE);
+            state.data.adm1177[i].current = Math.round(iRaw * ADM_I_SCALE);
+            offset += 3;
+        }
+
+        // Update all cards
+        for (let i = 0; i < 6; i++) updateINA226Card(i);
+        for (let i = 0; i < 2; i++) updateTMP102Card(i);
+        for (let i = 0; i < 4; i++) updateADM1177Card(i);
     }
 
     // ---- UI Updates ----------------------------------------------------------
@@ -518,11 +585,10 @@
         dom.rawToggle.classList.toggle('active', state.rawVisible);
     }
 
-    function appendRaw(text) {
-        // Remove ANSI escape codes for display
-        const clean = text.replace(/\x1B\[[0-9;]*[a-zA-Z]|\x1Bc/g, '');
-        dom.rawOutput.textContent += clean;
-        // Limit raw output size
+    function appendRawHex(bytes) {
+        // Show hex dump of binary data
+        const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(' ');
+        dom.rawOutput.textContent += hex + '\n';
         if (dom.rawOutput.textContent.length > 20000) {
             dom.rawOutput.textContent = dom.rawOutput.textContent.slice(-10000);
         }
